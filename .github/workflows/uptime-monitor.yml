@@ -1,0 +1,170 @@
+# External uptime monitor — runs on GitHub's machines, so it still alerts when the server is down.
+#   Every 5 minutes: API /health/live (staging + production), dashboard and website (staging + production), and the
+#   TLS certificate of each host (alert when fewer than 14 days are left).
+#   On failure: opens ONE GitHub issue (label "uptime"), updates it when the set of failing checks changes, closes it on
+#   recovery, and sends an e-mail on open / change / recovery when the SMTP secrets exist (otherwise the issue only).
+#
+# COST — read before enabling (docs: tools/uptime-monitor/README-AR.md):
+#   rehlabus is on the GitHub Free plan: private repositories get 2,000 Actions minutes / month and every run is billed
+#   as at least 1 minute. Every 5 minutes = ~8,640 minutes / month, which would use up the minutes the deploy builds need.
+#   So the scheduled run does nothing (0 minutes) until the repository VARIABLE UPTIME_MONITOR_ENABLED = true.
+#   Recommended: copy this file into a small PUBLIC repository (e.g. rehlabus/ataam-uptime; public repos have free
+#   minutes) and set the variable there; or enable it here only on a paid plan. Manual runs (Run workflow) always work.
+#
+# Settings (Settings → Secrets and variables → Actions):
+#   variable UPTIME_MONITOR_ENABLED = true        turn the 5-minute schedule on
+#   variable UPTIME_SKIP            = names       optional, comma list of check names to skip (e.g. "website-production")
+#   variable UPTIME_ALERT_TO        = e-mail(s)   alert recipients, comma separated
+#   secret   UPTIME_SMTP_SERVER     the SMTP host of the mailbox
+#   secret   UPTIME_SMTP_PORT       465 (SSL) or 587 (STARTTLS)
+#   secret   UPTIME_SMTP_USERNAME   e.g. noreply@ataam.net
+#   secret   UPTIME_SMTP_PASSWORD   the mailbox password / Gmail app password
+name: Uptime monitor
+
+on:
+  schedule:
+    - cron: '*/5 * * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  issues: write
+
+concurrency:
+  group: uptime-monitor
+  cancel-in-progress: false
+
+jobs:
+  check:
+    if: github.event_name == 'workflow_dispatch' || vars.UPTIME_MONITOR_ENABLED == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    env:
+      # name|url|expected HTTP status
+      TARGETS: |
+        api-staging|https://api-staging.ataam.net/health/live|200
+        api-production|https://api.ataam.net/health/live|200
+        dashboard-staging|https://staging.ataam.net/|200
+        dashboard-production|https://app.ataam.net/|200
+        website-staging|https://www-staging.ataam.net/|200
+        website-production|https://ataam.net/|200
+      SKIP: ${{ vars.UPTIME_SKIP }}
+      CERT_MIN_DAYS: '14'
+    outputs:
+      failing: ${{ steps.probe.outputs.failing }}
+    steps:
+      - name: Probe
+        id: probe
+        shell: bash
+        run: |
+          set -u
+          : > results.txt
+          failing=""
+          while IFS='|' read -r name url want; do
+            [ -z "${name// /}" ] && continue
+            if [[ ",${SKIP// /}," == *",$name,"* ]]; then echo "SKIP $name"; continue; fi
+            ok=0; code=000; time=0
+            for attempt in 1 2 3; do
+              out=$(curl -sS -o /dev/null -w '%{http_code} %{time_total}' --max-time 20 -L --max-redirs 3 -A 'AtaamUptimeMonitor/1.0' "$url" 2>/dev/null) || out="000 0"
+              code=${out%% *}; time=${out##* }
+              if [ "$code" = "$want" ]; then ok=1; break; fi
+              [ "$attempt" -lt 3 ] && sleep 15
+            done
+            host=$(echo "$url" | sed -E 's#https?://([^/:]+).*#\1#')
+            end=$(echo | timeout 15 openssl s_client -servername "$host" -connect "$host:443" 2>/dev/null | openssl x509 -noout -enddate 2>/dev/null | cut -d= -f2)
+            days="?"
+            if [ -n "$end" ]; then days=$(( ( $(date -d "$end" +%s) - $(date +%s) ) / 86400 )); fi
+            detail="HTTP $code (want $want), ${time}s, cert ${days}d"
+            if [ "$ok" -ne 1 ]; then
+              failing="$failing,$name"; echo "DOWN $name $url $detail" | tee -a results.txt
+            elif [ "$days" = "?" ] || [ "$days" -lt "$CERT_MIN_DAYS" ]; then
+              failing="$failing,$name-certificate"; echo "CERT $name $url $detail" | tee -a results.txt
+            else
+              echo "UP   $name $url $detail" | tee -a results.txt
+            fi
+          done <<< "$TARGETS"
+          failing="${failing#,}"
+          echo "failing=$failing" >> "$GITHUB_OUTPUT"
+          { echo '### Uptime'; echo '```'; cat results.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Open / update / close the incident issue
+        id: issue
+        uses: actions/github-script@v7
+        env:
+          FAILING: ${{ steps.probe.outputs.failing }}
+        with:
+          script: |
+            const fs = require('fs');
+            const failing = (process.env.FAILING || '').split(',').filter(Boolean).sort();
+            const results = fs.readFileSync('results.txt', 'utf8');
+            const runUrl = `${context.serverUrl}/${context.repo.owner}/${context.repo.repo}/actions/runs/${context.runId}`;
+            const now = new Date().toISOString().replace('T', ' ').slice(0, 16) + ' UTC';
+            const label = 'uptime';
+            try { await github.rest.issues.createLabel({ ...context.repo, name: label, color: 'b60205', description: 'External uptime monitor incident' }); } catch (e) { /* exists */ }
+            const open = (await github.rest.issues.listForRepo({ ...context.repo, state: 'open', labels: label, per_page: 5 })).data.filter(i => !i.pull_request);
+            const issue = open[0];
+            const marker = (s) => `<!-- failing:${s.join(',')} -->`;
+            const prev = issue ? ((issue.body || '').match(/<!-- failing:([^>]*) -->/) || [, ''])[1].split(',').filter(Boolean).sort() : [];
+            const body = (s) => `${marker(s)}\n**المتعطل الآن (Failing):** ${s.join(', ') || '-'}\n\nآخر فحص (Last check): ${now} — [run](${runUrl})\n\n\`\`\`\n${results}\`\`\`\n\nيُغلق تلقائياً عند عودة الخدمة. (Closed automatically on recovery.)`;
+            let event = 'none';
+            if (failing.length && !issue) {
+              const created = await github.rest.issues.create({ ...context.repo, title: `🔴 Ataam down: ${failing.join(', ')}`, labels: [label], body: body(failing) });
+              event = 'down'; core.setOutput('issue_url', created.data.html_url);
+            } else if (failing.length && issue) {
+              await github.rest.issues.update({ ...context.repo, issue_number: issue.number, body: body(failing), title: `🔴 Ataam down: ${failing.join(', ')}` });
+              if (failing.join(',') !== prev.join(',')) {
+                await github.rest.issues.createComment({ ...context.repo, issue_number: issue.number, body: `تغيّر المتعطل (changed) ${now}: **${failing.join(', ')}** (was ${prev.join(', ') || '-'})\n\n\`\`\`\n${results}\`\`\`` });
+                event = 'changed';
+              }
+              core.setOutput('issue_url', issue.html_url);
+            } else if (!failing.length && issue) {
+              await github.rest.issues.createComment({ ...context.repo, issue_number: issue.number, body: `✅ عادت كل الخدمات (all checks up) ${now}\n\n\`\`\`\n${results}\`\`\`` });
+              await github.rest.issues.update({ ...context.repo, issue_number: issue.number, state: 'closed', body: body([]) });
+              event = 'recovered'; core.setOutput('issue_url', issue.html_url);
+            }
+            core.setOutput('event', event);
+            core.info(`event=${event} failing=${failing.join(',') || '-'}`);
+
+      - name: E-mail (only on open / change / recovery, only when the SMTP secrets exist)
+        if: steps.issue.outputs.event != 'none'
+        env:
+          EVENT: ${{ steps.issue.outputs.event }}
+          ISSUE_URL: ${{ steps.issue.outputs.issue_url }}
+          FAILING: ${{ steps.probe.outputs.failing }}
+          SMTP_SERVER: ${{ secrets.UPTIME_SMTP_SERVER }}
+          SMTP_PORT: ${{ secrets.UPTIME_SMTP_PORT }}
+          SMTP_USERNAME: ${{ secrets.UPTIME_SMTP_USERNAME }}
+          SMTP_PASSWORD: ${{ secrets.UPTIME_SMTP_PASSWORD }}
+          ALERT_TO: ${{ vars.UPTIME_ALERT_TO }}
+        shell: bash
+        run: |
+          if [ -z "$SMTP_SERVER" ] || [ -z "$SMTP_USERNAME" ] || [ -z "$SMTP_PASSWORD" ] || [ -z "$ALERT_TO" ]; then
+            echo "::notice::No e-mail sent: add secrets UPTIME_SMTP_SERVER / UPTIME_SMTP_PORT / UPTIME_SMTP_USERNAME / UPTIME_SMTP_PASSWORD and variable UPTIME_ALERT_TO (the GitHub issue is the alert until then)."
+            exit 0
+          fi
+          python3 - <<'PY'
+          import os, smtplib, ssl
+          from email.message import EmailMessage
+          ev, failing = os.environ['EVENT'], os.environ.get('FAILING') or '-'
+          subject = {'down': f'[Ataam] DOWN: {failing}', 'changed': f'[Ataam] still down / changed: {failing}', 'recovered': '[Ataam] RECOVERED - all checks up'}[ev]
+          msg = EmailMessage()
+          msg['Subject'] = subject
+          msg['From'] = os.environ['SMTP_USERNAME']
+          msg['To'] = os.environ['ALERT_TO']
+          msg.set_content(f"{subject}\n\nIssue: {os.environ.get('ISSUE_URL','')}\n\n" + open('results.txt', encoding='utf-8').read())
+          port = int(os.environ.get('SMTP_PORT') or 465)
+          ctx = ssl.create_default_context()
+          if port == 465:
+              s = smtplib.SMTP_SSL(os.environ['SMTP_SERVER'], port, context=ctx, timeout=30)
+          else:
+              s = smtplib.SMTP(os.environ['SMTP_SERVER'], port, timeout=30); s.starttls(context=ctx)
+          s.login(os.environ['SMTP_USERNAME'], os.environ['SMTP_PASSWORD'])
+          s.send_message(msg); s.quit()
+          print('e-mail sent:', subject)
+          PY
+
+      - name: Fail the run while something is down (red badge in Actions)
+        if: steps.probe.outputs.failing != ''
+        run: |
+          echo "::error::Failing: ${{ steps.probe.outputs.failing }}"
+          exit 1
