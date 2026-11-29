@@ -1,6 +1,6 @@
 # External uptime monitor — runs on GitHub's machines, so it still alerts when the server is down.
 #   Every 5 minutes: API /health/live (staging + production), dashboard and website (staging + production), and the
-#   TLS certificate of each host (alert when fewer than 14 days are left).
+#   TLS certificate of the 7 public hosts in CERT_HOSTS (alert when fewer than 21 days are left; check names cert-<host>).
 #   On failure: opens ONE GitHub issue (label "uptime"), updates it when the set of failing checks changes, closes it on
 #   recovery, and sends an e-mail on open / change / recovery when the SMTP secrets exist (otherwise the issue only).
 #
@@ -13,7 +13,7 @@
 #
 # Settings (Settings → Secrets and variables → Actions):
 #   variable UPTIME_MONITOR_ENABLED = true        turn the 5-minute schedule on
-#   variable UPTIME_SKIP            = names       optional, comma list of check names to skip (e.g. "website-production")
+#   variable UPTIME_SKIP            = names       optional, comma list of check names to skip (e.g. "website-production,cert-ataam.net")
 #   variable UPTIME_ALERT_TO        = e-mail(s)   alert recipients, comma separated
 #   secret   UPTIME_SMTP_SERVER     the SMTP host of the mailbox
 #   secret   UPTIME_SMTP_PORT       465 (SSL) or 587 (STARTTLS)
@@ -38,7 +38,7 @@ jobs:
   check:
     if: github.event_name == 'workflow_dispatch' || vars.UPTIME_MONITOR_ENABLED == 'true'
     runs-on: ubuntu-latest
-    timeout-minutes: 8
+    timeout-minutes: 12
     env:
       # name|url|expected HTTP status
       TARGETS: |
@@ -49,7 +49,8 @@ jobs:
         website-staging|https://www-staging.ataam.net/|200
         website-production|https://ataam.net/|200
       SKIP: ${{ vars.UPTIME_SKIP }}
-      CERT_MIN_DAYS: '14'
+      CERT_MIN_DAYS: '21'
+      CERT_HOSTS: ataam.net www.ataam.net app.ataam.net api.ataam.net www-staging.ataam.net staging.ataam.net api-staging.ataam.net
     outputs:
       failing: ${{ steps.probe.outputs.failing }}
     steps:
@@ -70,19 +71,30 @@ jobs:
               if [ "$code" = "$want" ]; then ok=1; break; fi
               [ "$attempt" -lt 3 ] && sleep 15
             done
-            host=$(echo "$url" | sed -E 's#https?://([^/:]+).*#\1#')
-            end=$(echo | timeout 15 openssl s_client -servername "$host" -connect "$host:443" 2>/dev/null | openssl x509 -noout -enddate 2>/dev/null | cut -d= -f2)
-            days="?"
-            if [ -n "$end" ]; then days=$(( ( $(date -d "$end" +%s) - $(date +%s) ) / 86400 )); fi
-            detail="HTTP $code (want $want), ${time}s, cert ${days}d"
+            detail="HTTP $code (want $want), ${time}s"
             if [ "$ok" -ne 1 ]; then
               failing="$failing,$name"; echo "DOWN $name $url $detail" | tee -a results.txt
-            elif [ "$days" = "?" ] || [ "$days" -lt "$CERT_MIN_DAYS" ]; then
-              failing="$failing,$name-certificate"; echo "CERT $name $url $detail" | tee -a results.txt
             else
               echo "UP   $name $url $detail" | tee -a results.txt
             fi
           done <<< "$TARGETS"
+          # TLS certificate of every public host (alert below CERT_MIN_DAYS days, or when no certificate answers)
+          for host in $CERT_HOSTS; do
+            name="cert-$host"
+            if [[ ",${SKIP// /}," == *",$name,"* ]]; then echo "SKIP $name"; continue; fi
+            days="?"
+            for attempt in 1 2; do
+              # "|| true": the job shell runs with -e -o pipefail, an unreachable host must not end the probe
+              end=$(echo | timeout 15 openssl s_client -servername "$host" -connect "$host:443" 2>/dev/null | openssl x509 -noout -enddate 2>/dev/null | cut -d= -f2) || true
+              if [ -n "$end" ]; then days=$(( ( $(date -d "$end" +%s) - $(date +%s) ) / 86400 )); break; fi
+              [ "$attempt" -lt 2 ] && sleep 5
+            done
+            if [ "$days" = "?" ] || [ "$days" -lt "$CERT_MIN_DAYS" ]; then
+              failing="$failing,$name"; echo "CERT $name ${days}d left (alert below ${CERT_MIN_DAYS}d)" | tee -a results.txt
+            else
+              echo "OK   $name ${days}d left" | tee -a results.txt
+            fi
+          done
           failing="${failing#,}"
           echo "failing=$failing" >> "$GITHUB_OUTPUT"
           { echo '### Uptime'; echo '```'; cat results.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
