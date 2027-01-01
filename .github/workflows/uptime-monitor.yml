@@ -15,6 +15,11 @@
 #   variable UPTIME_MONITOR_ENABLED = true        turn the 5-minute schedule on
 #   variable UPTIME_SKIP            = names       optional, comma list of check names to skip (e.g. "website-production,cert-ataam.net")
 #   variable UPTIME_ALERT_TO        = e-mail(s)   alert recipients, comma separated
+#   secret   ORIGIN_IP              optional, the server's own address. Behind Cloudflare the cert-<host> checks see Cloudflare's
+#                                   certificate, not the server's; with this secret the monitor ALSO reads the certificate the server
+#                                   itself presents (origin-cert-<host>, same 21-day rule), so an expiring server certificate still
+#                                   alerts before Cloudflare starts answering 526. A secret, so the address never appears in the
+#                                   public logs or issues.
 #   secret   UPTIME_SMTP_SERVER     the SMTP host of the mailbox
 #   secret   UPTIME_SMTP_PORT       465 (SSL) or 587 (STARTTLS)
 #   secret   UPTIME_SMTP_USERNAME   e.g. noreply@ataam.net
@@ -51,6 +56,7 @@ jobs:
       SKIP: ${{ vars.UPTIME_SKIP }}
       CERT_MIN_DAYS: '21'
       CERT_HOSTS: ataam.net www.ataam.net app.ataam.net api.ataam.net www-staging.ataam.net staging.ataam.net api-staging.ataam.net
+      ORIGIN_IP: ${{ secrets.ORIGIN_IP }}
     outputs:
       failing: ${{ steps.probe.outputs.failing }}
     steps:
@@ -95,6 +101,24 @@ jobs:
               echo "OK   $name ${days}d left" | tee -a results.txt
             fi
           done
+          # Behind Cloudflare: the certificate the server itself presents (only when the ORIGIN_IP secret exists; never printed)
+          if [ -n "${ORIGIN_IP:-}" ]; then
+            for host in $CERT_HOSTS; do
+              name="origin-cert-$host"
+              if [[ ",${SKIP// /}," == *",$name,"* ]]; then echo "SKIP $name"; continue; fi
+              days="?"
+              for attempt in 1 2; do
+                end=$(echo | timeout 15 openssl s_client -servername "$host" -connect "$ORIGIN_IP:443" 2>/dev/null | openssl x509 -noout -enddate 2>/dev/null | cut -d= -f2) || true
+                if [ -n "$end" ]; then days=$(( ( $(date -d "$end" +%s) - $(date +%s) ) / 86400 )); break; fi
+                [ "$attempt" -lt 2 ] && sleep 5
+              done
+              if [ "$days" = "?" ] || [ "$days" -lt "$CERT_MIN_DAYS" ]; then
+                failing="$failing,$name"; echo "CERT $name ${days}d left on the server (alert below ${CERT_MIN_DAYS}d)" | tee -a results.txt
+              else
+                echo "OK   $name ${days}d left on the server" | tee -a results.txt
+              fi
+            done
+          fi
           failing="${failing#,}"
           echo "failing=$failing" >> "$GITHUB_OUTPUT"
           { echo '### Uptime'; echo '```'; cat results.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
